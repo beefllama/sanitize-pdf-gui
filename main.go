@@ -1,8 +1,9 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"fmt"
-	"log"
 	"os/exec"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
+	"github.com/beefllama/easy"
 )
 
 func main() {
@@ -21,10 +23,22 @@ func main() {
 	outputChan := make(chan string)
 	doneChan := make(chan struct{})
 
+	ctx, ctxCancelFunc := context.WithCancel(context.Background())
+
+	var inputFileName, inputFilePath, outputDirectoryPath string
+
 	mainContent := container.NewVBox()
 
+	inputOutputLabel := widget.NewLabel("Input file: Unspecified\nOutput directory: Unspecified")
+	mainContent.Add(inputOutputLabel)
+
+	chooseFileButton := widget.NewButton("Choose file", func() {
+		chooseInputFileAndOutputLocation(w, inputOutputLabel, &inputFileName, &inputFilePath, &outputDirectoryPath)
+	})
+	mainContent.Add(chooseFileButton)
+
 	sanitizePDFButton := widget.NewButton("Sanitize PDF", func() {
-		chooseInputFileAndOutputLocation(w, outputChan)
+		sanitizePDF(ctx, w, outputChan, inputFileName, inputFilePath, outputDirectoryPath)
 	})
 	mainContent.Add(sanitizePDFButton)
 
@@ -38,7 +52,7 @@ func main() {
 		for {
 			select {
 			case output := <-outputChan:
-				fyne.DoAndWait(func() {
+				fyne.Do(func() {
 					cmdOutputTextArea.SetText(cmdOutputTextArea.Text + "\n" + output)
 				})
 			case <-doneChan:
@@ -47,27 +61,30 @@ func main() {
 		}
 	}()
 
+	w.SetOnClosed(func() {
+		doneChan <- struct{}{}
+		ctxCancelFunc()
+	})
+
 	w.SetContent(mainContent)
 	w.ShowAndRun()
-
-	doneChan <- struct{}{}
 }
 
-func chooseInputFileAndOutputLocation(window fyne.Window, outputChan chan<- string) {
-	var inputFileName, inputFilePath, outputDirectoryPath string
-
+func chooseInputFileAndOutputLocation(window fyne.Window, inputOutputLabel *widget.Label, inputFileName, inputFilePath, outputDirectoryPath *string) {
 	outputDirectoryDialog := dialog.NewFolderOpen(func(lu fyne.ListableURI, err error) {
 		if lu == nil {
 			return // nothing was selected
 		}
 
-		outputDirectoryPath = lu.Path()
+		*outputDirectoryPath = lu.Path()
 
-		log.Println("inputFilePath", inputFilePath)
-		log.Println("outputDirectoryPath", outputDirectoryPath)
-
-		sanitizePDF(window, outputChan, inputFileName, inputFilePath, outputDirectoryPath)
+		inputOutputLabel.SetText(fmt.Sprintf(
+			"Input file: %s\nOutput directory: %s",
+			easy.Ternary(len(*inputFilePath) == 0, "Unspecified", *inputFilePath),
+			easy.Ternary(len(*outputDirectoryPath) == 0, "Unspecified", *outputDirectoryPath),
+		))
 	}, window)
+	outputDirectoryDialog.SetTitleText("Choose directory where to store sanitized PDF file")
 
 	inputFileDialog := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
 		if err != nil {
@@ -82,59 +99,122 @@ func chooseInputFileAndOutputLocation(window fyne.Window, outputChan chan<- stri
 
 		reader.Close() // no need to read file, all we care about is the file path
 
-		inputFileName = strings.TrimSuffix(reader.URI().Name(), ".pdf")
-		inputFilePath = reader.URI().Path()
+		*inputFileName = strings.TrimSuffix(reader.URI().Name(), ".pdf")
+		*inputFilePath = reader.URI().Path()
 
 		outputDirectoryDialog.Show()
 	}, window)
 	inputFileDialog.SetFilter(storage.NewExtensionFileFilter([]string{".pdf"}))
+	inputFileDialog.SetTitleText("Choose PDF file to sanitize")
 
 	inputFileDialog.Show()
 }
 
-func sanitizePDF(window fyne.Window, outputChan chan<- string, inputFileName, inputFilePath, outputDirectoryPath string) {
+func sanitizePDF(ctx context.Context, window fyne.Window, outputChan chan<- string, inputFileName, inputFilePath, outputDirectoryPath string) {
 	tempFilepath := fmt.Sprintf("%s/temp_%s_.ps", outputDirectoryPath, inputFileName)
 
 	// 1. Convert to temp post script file, stripping of executable content.
-	output, err := exec.Command(
+	cmd := exec.CommandContext(
+		ctx,
 		"gs",
 		"-sDEVICE=ps2write",
 		"-dNOPAUSE",
 		fmt.Sprintf("-sOUTPUTFILE=%s", tempFilepath),
 		inputFilePath,
-	).CombinedOutput()
+	)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		dialog.ShowError(err, window)
 		return
 	}
-	outputChan <- string(output)
+
+	err = cmd.Start()
+	if err != nil {
+		dialog.ShowError(err, window)
+		return
+	}
+
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			outputChan <- scanner.Text()
+		}
+	}()
+
+	err = cmd.Wait()
+	if err != nil {
+		dialog.ShowError(err, window)
+		return
+	}
 
 	outputFilePath := fmt.Sprintf("%s/%s", outputDirectoryPath, inputFileName+"-sanitized.pdf")
 
 	// 2. Convert to sanitized pdf version.
-	output, err = exec.Command(
+	cmd = exec.CommandContext(
+		ctx,
 		"gs",
 		"-sDEVICE=pdfwrite",
 		"-dNOPAUSE",
 		fmt.Sprintf("-sOUTPUTFILE=%s", outputFilePath),
 		tempFilepath,
-	).CombinedOutput()
+	)
+
+	stdout, err = cmd.StdoutPipe()
 	if err != nil {
 		dialog.ShowError(err, window)
 		return
 	}
-	outputChan <- string(output)
+
+	err = cmd.Start()
+	if err != nil {
+		dialog.ShowError(err, window)
+		return
+	}
+
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			outputChan <- scanner.Text()
+		}
+	}()
+
+	err = cmd.Wait()
+	if err != nil {
+		dialog.ShowError(err, window)
+		return
+	}
 
 	// 3. Delete temp file.
-	output, err = exec.Command(
+	cmd = exec.CommandContext(
+		ctx,
 		"rm",
 		tempFilepath,
-	).CombinedOutput()
+	)
+
+	stdout, err = cmd.StdoutPipe()
 	if err != nil {
 		dialog.ShowError(err, window)
 		return
 	}
-	outputChan <- string(output)
+
+	err = cmd.Start()
+	if err != nil {
+		dialog.ShowError(err, window)
+		return
+	}
+
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			outputChan <- scanner.Text()
+		}
+	}()
+
+	err = cmd.Wait()
+	if err != nil {
+		dialog.ShowError(err, window)
+		return
+	}
 
 	outputChan <- "Done!"
 }

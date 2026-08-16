@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"math"
 	"os/exec"
 	"strings"
 
@@ -15,6 +17,8 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/beefllama/easy"
 )
+
+const clearSignal = "__CLEAR__"
 
 func main() {
 	a := app.New()
@@ -38,7 +42,7 @@ func main() {
 	mainContent.Add(chooseFileButton)
 
 	sanitizePDFButton := widget.NewButton("Sanitize PDF", func() {
-		sanitizePDF(ctx, w, outputChan, inputFileName, inputFilePath, outputDirectoryPath)
+		go sanitizePDF(ctx, w, outputChan, inputFileName, inputFilePath, outputDirectoryPath)
 	})
 	mainContent.Add(sanitizePDFButton)
 
@@ -48,15 +52,20 @@ func main() {
 	mainContent.Add(cmdOutputTextArea)
 
 	go func() {
-	loop:
 		for {
 			select {
 			case output := <-outputChan:
 				fyne.Do(func() {
-					cmdOutputTextArea.SetText(cmdOutputTextArea.Text + "\n" + output)
+					if output == clearSignal {
+						cmdOutputTextArea.SetText("")
+					} else {
+						cmdOutputTextArea.CursorRow = math.MaxInt
+						cmdOutputTextArea.CursorColumn = math.MaxInt
+						cmdOutputTextArea.Append("\n" + output)
+					}
 				})
 			case <-doneChan:
-				break loop
+				return
 			}
 		}
 	}()
@@ -111,110 +120,87 @@ func chooseInputFileAndOutputLocation(window fyne.Window, inputOutputLabel *widg
 }
 
 func sanitizePDF(ctx context.Context, window fyne.Window, outputChan chan<- string, inputFileName, inputFilePath, outputDirectoryPath string) {
+	outputChan <- clearSignal
+
 	tempFilepath := fmt.Sprintf("%s/temp_%s_.ps", outputDirectoryPath, inputFileName)
 
 	// 1. Convert to temp post script file, stripping of executable content.
-	cmd := exec.CommandContext(
+	err := runCommand(
 		ctx,
+		outputChan,
 		"gs",
 		"-sDEVICE=ps2write",
 		"-dNOPAUSE",
 		fmt.Sprintf("-sOUTPUTFILE=%s", tempFilepath),
 		inputFilePath,
 	)
-	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		dialog.ShowError(err, window)
-		return
-	}
-
-	err = cmd.Start()
-	if err != nil {
-		dialog.ShowError(err, window)
-		return
-	}
-
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			outputChan <- scanner.Text()
-		}
-	}()
-
-	err = cmd.Wait()
-	if err != nil {
-		dialog.ShowError(err, window)
+		showError(window, err)
 		return
 	}
 
 	outputFilePath := fmt.Sprintf("%s/%s", outputDirectoryPath, inputFileName+"-sanitized.pdf")
 
 	// 2. Convert to sanitized pdf version.
-	cmd = exec.CommandContext(
+	err = runCommand(
 		ctx,
+		outputChan,
 		"gs",
 		"-sDEVICE=pdfwrite",
 		"-dNOPAUSE",
 		fmt.Sprintf("-sOUTPUTFILE=%s", outputFilePath),
 		tempFilepath,
 	)
-
-	stdout, err = cmd.StdoutPipe()
 	if err != nil {
-		dialog.ShowError(err, window)
-		return
-	}
-
-	err = cmd.Start()
-	if err != nil {
-		dialog.ShowError(err, window)
-		return
-	}
-
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			outputChan <- scanner.Text()
-		}
-	}()
-
-	err = cmd.Wait()
-	if err != nil {
-		dialog.ShowError(err, window)
+		showError(window, err)
 		return
 	}
 
 	// 3. Delete temp file.
-	cmd = exec.CommandContext(
+	err = runCommand(
 		ctx,
+		outputChan,
 		"rm",
 		tempFilepath,
 	)
-
-	stdout, err = cmd.StdoutPipe()
 	if err != nil {
-		dialog.ShowError(err, window)
-		return
-	}
-
-	err = cmd.Start()
-	if err != nil {
-		dialog.ShowError(err, window)
-		return
-	}
-
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			outputChan <- scanner.Text()
-		}
-	}()
-
-	err = cmd.Wait()
-	if err != nil {
-		dialog.ShowError(err, window)
+		showError(window, err)
 		return
 	}
 
 	outputChan <- "Done!"
+}
+
+func runCommand(ctx context.Context, outputChan chan<- string, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(pr)
+		for scanner.Scan() {
+			outputChan <- scanner.Text()
+		}
+		pr.Close()
+	}()
+
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		return err
+	}
+
+	err := cmd.Wait()
+	pw.Close()
+	<-done
+	return err
+}
+
+func showError(window fyne.Window, err error) {
+	fyne.Do(func() {
+		dialog.ShowError(err, window)
+	})
 }

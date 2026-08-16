@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"math"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -19,6 +22,8 @@ import (
 )
 
 const clearSignal = "__CLEAR__"
+
+var pageRe = regexp.MustCompile(`(?i)page\s+(\d+)`)
 
 func main() {
 	a := app.New()
@@ -41,10 +46,13 @@ func main() {
 	})
 	mainContent.Add(chooseFileButton)
 
+	progressBar := widget.NewProgressBar()
+
 	sanitizePDFButton := widget.NewButton("Sanitize PDF", func() {
-		go sanitizePDF(ctx, w, outputChan, inputFileName, inputFilePath, outputDirectoryPath)
+		go sanitizePDF(ctx, w, outputChan, progressBar, inputFileName, inputFilePath, outputDirectoryPath)
 	})
 	mainContent.Add(sanitizePDFButton)
+	mainContent.Add(progressBar)
 
 	cmdOutputTextArea := widget.NewMultiLineEntry()
 	cmdOutputTextArea.Disable()
@@ -119,15 +127,45 @@ func chooseInputFileAndOutputLocation(window fyne.Window, inputOutputLabel *widg
 	inputFileDialog.Show()
 }
 
-func sanitizePDF(ctx context.Context, window fyne.Window, outputChan chan<- string, inputFileName, inputFilePath, outputDirectoryPath string) {
+func sanitizePDF(ctx context.Context, window fyne.Window, outputChan chan<- string, progressBar *widget.ProgressBar, inputFileName, inputFilePath, outputDirectoryPath string) {
 	outputChan <- clearSignal
+
+	fyne.Do(func() {
+		progressBar.SetValue(0)
+	})
+
+	pageCount, err := getPageCount(inputFilePath)
+	if err != nil {
+		pageCount = 0
+	}
+	if pageCount > 0 {
+		fyne.Do(func() {
+			progressBar.SetValue(0.1)
+		})
+	}
 
 	tempFilepath := fmt.Sprintf("%s/temp_%s_.ps", outputDirectoryPath, inputFileName)
 
 	// 1. Convert to temp post script file, stripping of executable content.
-	err := runCommand(
+	err = runCommand(
 		ctx,
 		outputChan,
+		func(line string) {
+			if pageCount == 0 {
+				return
+			}
+			matches := pageRe.FindStringSubmatch(line)
+			if matches == nil {
+				return
+			}
+			n, err := strconv.Atoi(matches[1])
+			if err != nil || n <= 0 {
+				return
+			}
+			fyne.Do(func() {
+				progressBar.SetValue(0.1 + float64(n)/float64(pageCount)*0.8)
+			})
+		},
 		"gs",
 		"-sDEVICE=ps2write",
 		"-dNOPAUSE",
@@ -145,6 +183,22 @@ func sanitizePDF(ctx context.Context, window fyne.Window, outputChan chan<- stri
 	err = runCommand(
 		ctx,
 		outputChan,
+		func(line string) {
+			if pageCount == 0 {
+				return
+			}
+			matches := pageRe.FindStringSubmatch(line)
+			if matches == nil {
+				return
+			}
+			n, err := strconv.Atoi(matches[1])
+			if err != nil || n <= 0 {
+				return
+			}
+			fyne.Do(func() {
+				progressBar.SetValue(0.9 + float64(n)/float64(pageCount)*0.1)
+			})
+		},
 		"gs",
 		"-sDEVICE=pdfwrite",
 		"-dNOPAUSE",
@@ -160,6 +214,7 @@ func sanitizePDF(ctx context.Context, window fyne.Window, outputChan chan<- stri
 	err = runCommand(
 		ctx,
 		outputChan,
+		nil,
 		"rm",
 		tempFilepath,
 	)
@@ -168,10 +223,14 @@ func sanitizePDF(ctx context.Context, window fyne.Window, outputChan chan<- stri
 		return
 	}
 
+	fyne.Do(func() {
+		progressBar.SetValue(1.0)
+	})
+
 	outputChan <- "Done!"
 }
 
-func runCommand(ctx context.Context, outputChan chan<- string, name string, args ...string) error {
+func runCommand(ctx context.Context, outputChan chan<- string, progressFn func(string), name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 
 	pr, pw := io.Pipe()
@@ -183,7 +242,11 @@ func runCommand(ctx context.Context, outputChan chan<- string, name string, args
 		defer close(done)
 		scanner := bufio.NewScanner(pr)
 		for scanner.Scan() {
-			outputChan <- scanner.Text()
+			line := scanner.Text()
+			if progressFn != nil {
+				progressFn(line)
+			}
+			outputChan <- line
 		}
 		pr.Close()
 	}()
@@ -197,6 +260,23 @@ func runCommand(ctx context.Context, outputChan chan<- string, name string, args
 	pw.Close()
 	<-done
 	return err
+}
+
+func getPageCount(inputPath string) (int, error) {
+	cmd := exec.Command("gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=bbox", inputPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return 0, err
+	}
+	count := 0
+	scanner := bufio.NewScanner(&stderr)
+	for scanner.Scan() {
+		if strings.Contains(scanner.Text(), "%%BoundingBox") {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func showError(window fyne.Window, err error) {
